@@ -1454,6 +1454,31 @@ final connectedMonitorDevicesProvider = Provider<String>((ref) {
   return names.join(';');
 });
 
+/// Tracks connected monitor device names alongside their DDC/CI support state.
+/// Emits when displays are connected, disconnected, re-enumerated, or transition
+/// between DDC/CI and overlay-only modes (e.g. after rechecking a powered-on monitor),
+/// without re-firing on routine realBrightness/realTemperature updates.
+final connectedMonitorCapabilitiesProvider = Provider<String>((ref) {
+  final monitorsAsync = ref.watch(monitorListProvider);
+  final monitors = monitorsAsync.value ?? [];
+  final entries =
+      monitors.map((m) => '${m.deviceName}:${m.isDdcSupported}').toList()
+        ..sort();
+  return entries.join(';');
+});
+
+Map<String, bool> _parseMonitorCapabilities(String? raw) {
+  if (raw == null || raw.isEmpty) return const {};
+  final result = <String, bool>{};
+  for (final entry in raw.split(';')) {
+    final separator = entry.lastIndexOf(':');
+    if (separator <= 0) continue;
+    result[entry.substring(0, separator)] =
+        entry.substring(separator + 1) == 'true';
+  }
+  return result;
+}
+
 /// Provider for the monitor(s) currently being edited or controlled.
 /// Default is {'all'}.
 class SelectedMonitorsNotifier extends Notifier<Set<String>> {
@@ -3207,13 +3232,14 @@ void _applyManualBrightness(
 
 // Listener lifetime must not depend on the settings changes it applies.
 final manualBrightnessAdjustmentProvider = Provider<void>((ref) {
-  ref.listen<String>(connectedMonitorDevicesProvider, (previous, next) {
-    final previousDevices = previous?.split(';').toSet() ?? <String>{};
-    final added = next
-        .split(';')
-        .where((id) => id.isNotEmpty && !previousDevices.contains(id))
-        .toSet();
-    if (added.isNotEmpty) _applyManualBrightness(ref, selection: added);
+  ref.listen<String>(connectedMonitorCapabilitiesProvider, (previous, next) {
+    final previousStates = _parseMonitorCapabilities(previous);
+    final nextStates = _parseMonitorCapabilities(next);
+    final affected = <String>{
+      for (final entry in nextStates.entries)
+        if (previousStates[entry.key] != entry.value) entry.key,
+    };
+    if (affected.isNotEmpty) _applyManualBrightness(ref, selection: affected);
   });
   ref.listen<AsyncValue<Map<String, SettingsState>>>(settingsProvider, (
     previous,
@@ -3290,7 +3316,7 @@ final manualBrightnessAdjustmentProvider = Provider<void>((ref) {
 /// Brightness does not wait for the independent temperature settings to load.
 final automaticBrightnessAdjustmentProvider = Provider<void>((ref) {
   ref.watch(manualBrightnessAdjustmentProvider);
-  ref.watch(connectedMonitorDevicesProvider);
+  ref.watch(connectedMonitorCapabilitiesProvider);
   final monitors = ref.read(monitorListProvider).value ?? [];
   final offsets = ref.watch(brightnessOffsetsProvider);
   final visibility = ref.watch(appLifecycleProvider);

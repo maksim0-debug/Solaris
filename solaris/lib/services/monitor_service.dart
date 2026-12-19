@@ -178,6 +178,10 @@ class MonitorService {
       if (success == true) {
         _lastSentBrightness[cacheKey] = brightness;
         _lastSentBrightness[deviceName] = brightness;
+        // Switching between overlay-only and DDC/CI invalidates the opposite
+        // mode's cache so returning to DDC/CI always invokes native to clear
+        // any active overlay even if hardware brightness already matches.
+        _lastSentBrightness.remove('$deviceName:${!isOverlayOnly}');
 
         if (kDebugMode && !isOverlayOnly) {
           _immediateDebugTimers[deviceName]?.cancel();

@@ -129,8 +129,34 @@ class BrightnessService {
           isUIVisible: isUIVisible,
         );
 
+        final cachedHardware = _currentHardwareBrightness[deviceName];
+        final bool preserveNegativeDimming =
+            monitor.isDdcSupported &&
+            cachedHardware != null &&
+            cachedHardware < 0 &&
+            realHardware != null &&
+            realHardware >= 0 &&
+            realHardware <= MonitorService.hardwareBrightnessFloorThreshold;
+        final bool switchedFromOverlay =
+            previousRequest?.isOverlayOnly == true && !isOverlayOnly;
+        final bool shouldUseObservedStart =
+            monitor.isDdcSupported &&
+            realHardware != null &&
+            !_runningTransitions.contains(deviceName) &&
+            cachedHardware != null &&
+            !preserveNegativeDimming &&
+            (switchedFromOverlay
+                ? cachedHardware != realHardware
+                : (cachedHardware == target && realHardware != target));
+
         if (!_runningTransitions.contains(deviceName)) {
-          unawaited(_runTransitionLoop(deviceName, monitor.realBrightness));
+          unawaited(
+            _runTransitionLoop(
+              deviceName,
+              monitor.realBrightness,
+              useObservedStart: shouldUseObservedStart,
+            ),
+          );
         }
       }
     }
@@ -138,13 +164,16 @@ class BrightnessService {
 
   Future<void> _runTransitionLoop(
     String deviceName,
-    int? observedBrightness,
-  ) async {
+    int? observedBrightness, {
+    bool useObservedStart = false,
+  }) async {
     if (!_runningTransitions.add(deviceName)) return;
 
     try {
-      int? current =
-          _currentHardwareBrightness[deviceName] ?? observedBrightness;
+      int? current = useObservedStart
+          ? observedBrightness
+          : (_currentHardwareBrightness[deviceName] ?? observedBrightness);
+      var hasPendingObservedStart = useObservedStart;
       var failures = 0;
       _BrightnessRequest? failedRequest;
       var automaticStep = 1;
@@ -152,7 +181,9 @@ class BrightnessService {
       while (!_disposed) {
         final request = _requests[deviceName];
         if (request == null) break;
-        current = _currentHardwareBrightness[deviceName] ?? current;
+        if (!hasPendingObservedStart) {
+          current = _currentHardwareBrightness[deviceName] ?? current;
+        }
         final target = request.target;
         final diff = current == null ? null : (target - current).abs();
         final modeNeedsWrite =
@@ -234,6 +265,7 @@ class BrightnessService {
         current = next;
         _currentHardwareBrightness[deviceName] = next;
         _lastAppliedOverlayOnly[deviceName] = request.isOverlayOnly;
+        hasPendingObservedStart = false;
         try {
           _requests[deviceName]?.callback(deviceName, next);
         } catch (error, stack) {
