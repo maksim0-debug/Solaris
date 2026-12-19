@@ -65,7 +65,7 @@ Solaris is engineered for a broad spectrum of desktop workflows:
 - **Decoupled Modular Routing**: Independent lifecycle management for Solaris Control API and Sleep Integration API sharing a single HTTP daemon. Inactive subsystems return RFC 7807 `503 Service Unavailable`, while `/api/v1/health` reports live module health.
 - **28 Action Commands**: Execute display control (`set_brightness`, `set_temperature` with 1000..6500K range and per-monitor slug targeting), presets, circadian toggles, game mode, per-app override rules, and weather adjustments via API.
 - **Multiple Scoped API Keys**: Granular per-key permissions with **9-Layer Defense Pipeline** (DNS Rebinding protection, 64 KB payload guard, Subsystem Guard, CSWSH guard, LruCache rate limiting, constant-time SHA-256 token verification, and Granular Zero-Trust ACLs).
-- **Outbound Webhooks Engine**: 23 supported event types, SSRF safe validation, True IP-Pinning, HMAC-SHA256 signatures (`X-Solaris-Signature-256`), WAL Staging Buffer, and Dead Letter Queue (DLQ) retry/clearing.
+- **Outbound Webhooks Engine**: 23 supported event types, SSRF safe validation, True IP-Pinning, HMAC-SHA256 signatures (`X-Solaris-Signature`), WAL Staging Buffer, and Dead Letter Queue (DLQ) retry/clearing.
 - **Real-Time WebSocket**: Bi-directional streaming channel (`/api/v1/ws`) with request correlation (`cmd_id`), module subscriptions, and OS S3/S4 power state notifications.
 - **Embedded RapiDoc OpenAPI Docs**: Interactive API playground hosted locally at `/api/v1/docs` and OpenAPI 3.0.3 spec at `/api/v1/openapi.json`.
 

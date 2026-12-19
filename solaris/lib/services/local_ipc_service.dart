@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -19,8 +20,10 @@ import 'package:solaris/services/api_status_handler.dart';
 
 class LocalIpcService extends Notifier<LocalIpcServerState> {
   HttpServer? _server;
-  bool _isStarting = false;
-  int _startGeneration = 0;
+  int? _activeConfiguredPort;
+  InternetAddress? _activeBindAddress;
+  Future<void> _lifecycleQueue = Future<void>.value();
+  bool _isDisposed = false;
   late final ApiRouter _router;
   late final ApiStatusHandler _statusHandler;
   late final ApiControlHandler _controlHandler;
@@ -28,6 +31,23 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
   late final ApiAppOverridesHandler _appOverridesHandler;
 
   ApiRouter get router => _router;
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _lifecycleQueue = _lifecycleQueue.then((_) async {
+      try {
+        final result = await action();
+        if (!completer.isCompleted) {
+          completer.complete(result);
+        }
+      } catch (e, st) {
+        if (!completer.isCompleted) {
+          completer.completeError(e, st);
+        }
+      }
+    });
+    return completer.future;
+  }
 
   @override
   LocalIpcServerState build() {
@@ -51,13 +71,7 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
           if (settings != null) {
             final isApiEnabled = settings.isApiServerEnabled;
             final isSleepEnabled = settings.isSleepIpcServerEnabled;
-            final shouldRun = isApiEnabled || isSleepEnabled;
-
-            final port = settings.apiServerPort;
-            final prevPort =
-                prevSettings?.apiServerPort ?? prevSettings?.localIpcServerPort;
             final lanEnabled = settings.isApiLanAccessEnabled;
-            final prevLanEnabled = prevSettings?.isApiLanAccessEnabled;
 
             _router.apiKeys = settings.apiKeys;
             _router.requireLocalToken = settings.requireLocalToken;
@@ -84,28 +98,48 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
               } catch (_) {}
             }
 
-            if (!ref.mounted) return;
-            if (shouldRun) {
-              if (!state.isRunning) {
-                await start();
-              } else if (port != prevPort || lanEnabled != prevLanEnabled) {
-                await stop();
-                if (!ref.mounted) return;
-                await start();
+            if (!ref.mounted || _isDisposed) return;
+            await _runSerialized(() async {
+              if (!ref.mounted || _isDisposed) return;
+              final latestSettings =
+                  ref.read(settingsProvider).asData?.value['all'] ??
+                  ref.read(settingsProvider).value?['all'] ??
+                  settings;
+              final latestShouldRun =
+                  latestSettings.isApiServerEnabled ||
+                  latestSettings.isSleepIpcServerEnabled;
+              final latestPort = latestSettings.apiServerPort;
+              final latestLan = latestSettings.isApiLanAccessEnabled;
+              final desiredAddress = latestLan
+                  ? InternetAddress.anyIPv4
+                  : InternetAddress.loopbackIPv4;
+
+              if (latestShouldRun) {
+                if (!state.isRunning) {
+                  await _startInternal();
+                } else if (_activeConfiguredPort != latestPort ||
+                    _activeBindAddress != desiredAddress) {
+                  await _stopInternal();
+                  if (!ref.mounted || _isDisposed) return;
+                  await _startInternal();
+                }
+              } else {
+                if (state.isRunning) {
+                  await _stopInternal();
+                }
               }
-            } else {
-              if (state.isRunning || _isStarting) {
-                await stop();
-              }
-            }
+            });
           }
         });
       });
     }, fireImmediately: true);
 
     ref.onDispose(() {
+      _isDisposed = true;
       _server?.close(force: true);
       _server = null;
+      _activeConfiguredPort = null;
+      _activeBindAddress = null;
     });
 
     return const LocalIpcServerState(isRunning: false);
@@ -292,12 +326,11 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
     );
   }
 
-  /// Starts the HTTP server on configured port with auto-fallback to ports 45322..45330
-  Future<void> start() async {
-    if (state.isRunning || _isStarting) return;
+  /// Starts the HTTP server on configured port with transient retry before auto-fallback.
+  Future<void> start() => _runSerialized(_startInternal);
 
-    _isStarting = true;
-    final generation = ++_startGeneration;
+  Future<void> _startInternal() async {
+    if (_isDisposed || !ref.mounted || state.isRunning) return;
 
     HttpServer? boundServer;
 
@@ -307,7 +340,7 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
           ref.read(settingsProvider).value ??
           await ref.read(settingsProvider.future);
 
-      if (!ref.mounted || _startGeneration != generation) {
+      if (_isDisposed || !ref.mounted) {
         return;
       }
 
@@ -330,31 +363,49 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
           : InternetAddress.loopbackIPv4;
 
       int targetPort = configuredPort;
-      for (int offset = 0; offset <= 9; offset++) {
-        final currentPort = configuredPort + offset;
+
+      // Retry configuredPort briefly before falling back, so transient Windows
+      // TCP socket teardown after sleep/restart does not cause unnecessary port drift.
+      for (int attempt = 0; attempt < 3; attempt++) {
         try {
-          boundServer = await HttpServer.bind(bindAddress, currentPort);
-          targetPort = currentPort;
+          boundServer = await HttpServer.bind(bindAddress, configuredPort);
+          targetPort = configuredPort;
           break;
-        } on SocketException catch (e) {
-          if (offset == 9) {
-            debugPrint(
-              'LocalIpcService: Failed to bind to any port in range $configuredPort..${configuredPort + 9}: $e',
-            );
-            if (_startGeneration == generation) {
-              state = state.copyWith(
-                isRunning: false,
-                error: 'Failed to bind port: ${e.message}',
-                failedPort: configuredPort,
+        } on SocketException {
+          if (attempt < 2) {
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            if (_isDisposed || !ref.mounted) return;
+          }
+        }
+      }
+
+      if (boundServer == null) {
+        for (int offset = 1; offset <= 9; offset++) {
+          final currentPort = configuredPort + offset;
+          try {
+            boundServer = await HttpServer.bind(bindAddress, currentPort);
+            targetPort = currentPort;
+            break;
+          } on SocketException catch (e) {
+            if (offset == 9) {
+              debugPrint(
+                'LocalIpcService: Failed to bind to any port in range $configuredPort..${configuredPort + 9}: $e',
               );
+              if (!_isDisposed && ref.mounted) {
+                state = state.copyWith(
+                  isRunning: false,
+                  error: 'Failed to bind port: ${e.message}',
+                  failedPort: configuredPort,
+                );
+              }
+              return;
             }
-            return;
           }
         }
       }
 
       // Handle race condition: check if server still should run after async bind
-      if (!ref.mounted || _startGeneration != generation) {
+      if (_isDisposed || !ref.mounted) {
         try {
           await boundServer?.close(force: true);
         } catch (_) {}
@@ -368,7 +419,7 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
           (currentSettings?.isApiServerEnabled ?? false) ||
           (currentSettings?.isSleepIpcServerEnabled ?? false);
 
-      if (!stillShouldRun || _startGeneration != generation || !_isStarting) {
+      if (!stillShouldRun) {
         try {
           await boundServer?.close(force: true);
         } catch (_) {}
@@ -377,6 +428,8 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
 
       _server = boundServer;
       _server?.autoCompress = true;
+      _activeConfiguredPort = configuredPort;
+      _activeBindAddress = bindAddress;
 
       _listen();
 
@@ -403,15 +456,11 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
       try {
         await boundServer?.close(force: true);
       } catch (_) {}
-      if (_startGeneration == generation) {
+      if (!_isDisposed && ref.mounted) {
         state = state.copyWith(
           isRunning: false,
           error: 'Failed to start server: $e',
         );
-      }
-    } finally {
-      if (_startGeneration == generation) {
-        _isStarting = false;
       }
     }
   }
@@ -491,12 +540,14 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
     });
   }
 
-  Future<void> stop() async {
-    _startGeneration++;
-    _isStarting = false;
+  Future<void> stop() => _runSerialized(_stopInternal);
+
+  Future<void> _stopInternal() async {
     if (_server != null) {
       final s = _server!;
       _server = null;
+      _activeConfiguredPort = null;
+      _activeBindAddress = null;
 
       // 1. Close all active WebSocket clients gracefully with code 1001 (Going Away)
       try {
@@ -510,25 +561,29 @@ class LocalIpcService extends Notifier<LocalIpcServerState> {
         ref.read(webhookServiceProvider.notifier).pauseQueue();
       } catch (_) {}
 
-      // 3. Close HTTP Server
+      // 3. Close HTTP Server (short grace period, then force so port frees immediately)
       try {
         await s
             .close(force: false)
             .timeout(
-              const Duration(seconds: 2),
+              const Duration(milliseconds: 500),
               onTimeout: () => s.close(force: true),
             );
       } catch (_) {}
 
       debugPrint('LocalIpcService: Gracefully stopped API server.');
     }
-    state = const LocalIpcServerState(isRunning: false);
+    if (!_isDisposed && ref.mounted) {
+      state = const LocalIpcServerState(isRunning: false);
+    }
   }
 
-  Future<void> restartServer() async {
-    await stop();
-    await start();
-  }
+  Future<void> restartServer() => _runSerialized(() async {
+    await _stopInternal();
+    if (!_isDisposed && ref.mounted) {
+      await _startInternal();
+    }
+  });
 
   ApiPermissionsConfig _getPermissions([HttpRequest? request]) {
     if (request != null && request.attachedPermissions != null) {

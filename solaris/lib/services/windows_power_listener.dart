@@ -23,6 +23,8 @@ class WindowsPowerListener {
   final Ref ref;
   StreamSubscription<dynamic>? _subscription;
   bool _isSuspended = false;
+  bool _isResuming = false;
+  int _suspendEpoch = 0;
   bool _isDisposed = false;
 
   WindowsPowerListener(this.ref) {
@@ -62,8 +64,7 @@ class WindowsPowerListener {
       final wparam = eventMap['wparam'] as int?;
       if (wparam == PBT_APMSUSPEND) {
         await handleSystemSuspend();
-      } else if (wparam == PBT_APMSUSPEND ||
-          wparam == PBT_APMRESUMESUSPEND ||
+      } else if (wparam == PBT_APMRESUMESUSPEND ||
           wparam == PBT_APMRESUMEAUTOMATIC) {
         await handleSystemResume();
       }
@@ -80,6 +81,8 @@ class WindowsPowerListener {
   Future<void> handleSystemSuspend() async {
     if (_isDisposed || _isSuspended) return;
     _isSuspended = true;
+    _isResuming = false;
+    _suspendEpoch++;
     debugPrint(
       'WindowsPowerListener: PC entering Sleep S3/S4. Pausing subsystems...',
     );
@@ -97,7 +100,11 @@ class WindowsPowerListener {
 
   /// System Resume Handler
   Future<void> handleSystemResume() async {
-    if (_isDisposed || !_isSuspended) return;
+    // Windows emits PBT_APMRESUMEAUTOMATIC and PBT_APMRESUMESUSPEND back-to-back;
+    // _isResuming prevents duplicate concurrent server restarts on a single wake.
+    if (_isDisposed || !_isSuspended || _isResuming) return;
+    _isResuming = true;
+    final resumeEpoch = _suspendEpoch;
     debugPrint(
       'WindowsPowerListener: PC Resumed from Sleep S3/S4. Starting recovery sequence...',
     );
@@ -113,7 +120,7 @@ class WindowsPowerListener {
         await ref.read(localIpcServiceProvider.notifier).restartServer();
       }
 
-      if (_isDisposed) return;
+      if (_isDisposed || _suspendEpoch != resumeEpoch) return;
 
       if (isApiEnabled) {
         ref.read(webhookServiceProvider.notifier).resumeQueue();
@@ -128,15 +135,21 @@ class WindowsPowerListener {
       }
 
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      if (_isDisposed) return;
+      if (_isDisposed || _suspendEpoch != resumeEpoch) return;
 
       _isSuspended = false;
       debugPrint(
         'WindowsPowerListener: DDC/CI I2C Bus Ready after power resume.',
       );
     } catch (e) {
-      _isSuspended = false;
+      if (_suspendEpoch == resumeEpoch) {
+        _isSuspended = false;
+      }
       debugPrint('WindowsPowerListener: Error during resume handling: $e');
+    } finally {
+      if (_suspendEpoch == resumeEpoch) {
+        _isResuming = false;
+      }
     }
   }
 
