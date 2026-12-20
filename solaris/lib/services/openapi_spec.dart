@@ -720,7 +720,7 @@ class OpenApiSpec {
             'type': 'object',
             'properties': {
               'status': {'type': 'string', 'example': 'ok'},
-              'version': {'type': 'string', 'example': '1.5.3+1'},
+              'version': {'type': 'string', 'example': '1.5.4+1'},
               'uptime_seconds': {'type': 'integer', 'example': 3600},
               'timestamp': {'type': 'string', 'format': 'date-time'},
               'subsystems': {
