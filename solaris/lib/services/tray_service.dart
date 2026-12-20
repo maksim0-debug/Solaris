@@ -98,6 +98,9 @@ class TrayService with TrayListener {
     // before making the window visible to the user
     await Future<void>.delayed(const Duration(milliseconds: 150));
 
+    if (await windowManager.isMinimized()) {
+      await windowManager.restore();
+    }
     await windowManager.setSkipTaskbar(false);
     await windowManager.show();
     await windowManager.focus();

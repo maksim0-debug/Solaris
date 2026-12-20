@@ -22,6 +22,7 @@ import 'package:solaris/screens/settings_screen.dart';
 import 'package:solaris/screens/sleep_screen.dart';
 import 'package:solaris/screens/app_overrides_screen.dart';
 import 'package:solaris/providers/lifecycle_provider.dart';
+import 'package:solaris/utils/memory_utils.dart';
 import 'package:solaris/utils/status_helper.dart';
 import 'package:solaris/widgets/about_dialog.dart';
 import 'package:solaris/models/settings_state.dart';
@@ -70,8 +71,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         await windowManager.show();
         await Future<void>.delayed(const Duration(milliseconds: 250));
         await windowManager.minimize();
+        if (await windowManager.isMinimized()) {
+          ref.read(appLifecycleProvider.notifier).setMinimized();
+          MemoryUtils.trimMemory();
+        }
       } else if (startTray) {
+        ref.read(appLifecycleProvider.notifier).setHidden();
         await windowManager.hide();
+        MemoryUtils.trimMemory();
       }
     });
   }

@@ -145,8 +145,14 @@ void main(List<String> args) {
 
       // Prevent app from closing when clicking 'X'
       await windowManager.setPreventClose(true);
-      windowManager.addListener(WindowEventHandler(container));
-      WidgetsBinding.instance.addObserver(_SystemLifecycleObserver(container));
+      final lifecycleCoordinator = WindowLifecycleCoordinator(
+        container: container,
+        probe: const _WindowManagerVisibilityProbe(),
+      );
+      windowManager.addListener(WindowEventHandler(lifecycleCoordinator));
+      WidgetsBinding.instance.addObserver(
+        _SystemLifecycleObserver(lifecycleCoordinator),
+      );
 
       // Initialize Hotkey Service
       await container.read(hotkeyServiceProvider).init();
@@ -219,6 +225,9 @@ class SolarisApp extends ConsumerWidget {
     });
 
     final locale = ref.watch(localeProvider);
+    final isVisible = ref.watch(
+      appLifecycleProvider.select((s) => s == AppVisibilityState.visible),
+    );
 
     return MaterialApp(
       navigatorKey: rootNavigatorKey,
@@ -233,25 +242,48 @@ class SolarisApp extends ConsumerWidget {
       ],
       supportedLocales: const [Locale('en'), Locale('ru'), Locale('uk')],
       locale: locale,
+      // Globally halt all Tickers/AnimationControllers (including open dialogs
+      // and overlays) whenever the window is hidden in tray or minimized.
+      builder: (context, child) {
+        return TickerMode(
+          enabled: isVisible,
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
       home: const DashboardScreen(),
     );
   }
 }
 
+class _WindowManagerVisibilityProbe implements WindowVisibilityProbe {
+  const _WindowManagerVisibilityProbe();
+
+  @override
+  Future<bool> isVisible() => windowManager.isVisible();
+
+  @override
+  Future<bool> isMinimized() => windowManager.isMinimized();
+
+  @override
+  Future<bool> isPreventClose() => windowManager.isPreventClose();
+
+  @override
+  Future<void> hide() => windowManager.hide();
+
+  @override
+  void trimMemory() => MemoryUtils.trimMemory();
+}
+
 class WindowEventHandler extends WindowListener {
-  final ProviderContainer container;
-  WindowEventHandler(this.container);
+  final WindowLifecycleCoordinator coordinator;
+  WindowEventHandler(this.coordinator);
 
   @override
   Future<void> onWindowClose() async {
     if (kDebugMode) {
       debugPrint('🪟 [Window Debug] Event: Close (Prevented & Hidden)');
     }
-    bool isPreventClose = await windowManager.isPreventClose();
-    if (isPreventClose) {
-      container.read(appLifecycleProvider.notifier).setHidden();
-      await windowManager.hide();
-    }
+    await coordinator.handleWindowClose();
   }
 
   @override
@@ -259,7 +291,7 @@ class WindowEventHandler extends WindowListener {
     if (kDebugMode) {
       debugPrint('🪟 [Window Debug] Event: Minimize');
     }
-    container.read(appLifecycleProvider.notifier).setMinimized();
+    coordinator.handleWindowMinimize();
   }
 
   @override
@@ -267,7 +299,7 @@ class WindowEventHandler extends WindowListener {
     if (kDebugMode) {
       debugPrint('🪟 [Window Debug] Event: Restore');
     }
-    container.read(appLifecycleProvider.notifier).setVisible();
+    unawaited(coordinator.handleWindowRestore());
   }
 
   @override
@@ -275,7 +307,7 @@ class WindowEventHandler extends WindowListener {
     if (kDebugMode) {
       debugPrint('🪟 [Window Debug] Event: Focus');
     }
-    container.read(appLifecycleProvider.notifier).setVisible();
+    unawaited(coordinator.handleWindowFocus());
   }
 
   @override
@@ -283,20 +315,7 @@ class WindowEventHandler extends WindowListener {
     if (kDebugMode) {
       debugPrint('🪟 [Window Debug] Event: Blur (Focus Lost)');
     }
-
-    // If window was minimized (e.g. via Taskbar click, Win+D, or Alt+Tab toggle),
-    // trim memory and set minimized lifecycle state to stop GPU rendering and drop CPU/GPU to 0.0%
-    try {
-      bool isMinimized = await windowManager.isMinimized();
-      if (isMinimized) {
-        MemoryUtils.trimMemory();
-        container.read(appLifecycleProvider.notifier).setMinimized();
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('🪟 [Window Debug] Blur: isMinimized check failed: $e');
-      }
-    }
+    await coordinator.handleWindowBlur();
   }
 
   @override
@@ -326,34 +345,14 @@ class WindowEventHandler extends WindowListener {
 /// Listens to Flutter Engine system lifecycle state changes (inactive, hidden, paused, resumed)
 /// to automatically trim memory and update appLifecycleProvider state on OS events.
 class _SystemLifecycleObserver extends WidgetsBindingObserver {
-  final ProviderContainer container;
-  _SystemLifecycleObserver(this.container);
+  final WindowLifecycleCoordinator coordinator;
+  _SystemLifecycleObserver(this.coordinator);
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (kDebugMode) {
       debugPrint('🪟 [Engine Lifecycle Debug] State: $state');
     }
-    if (state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      MemoryUtils.trimMemory();
-      windowManager
-          .isMinimized()
-          .then((isMinimized) {
-            if (isMinimized) {
-              container.read(appLifecycleProvider.notifier).setMinimized();
-            }
-          })
-          .catchError((Object e) {
-            if (kDebugMode) {
-              debugPrint(
-                '🪟 [Engine Lifecycle Debug] isMinimized check failed: $e',
-              );
-            }
-          });
-    } else if (state == AppLifecycleState.resumed) {
-      container.read(appLifecycleProvider.notifier).setVisible();
-    }
+    unawaited(coordinator.handleAppLifecycleState(state));
   }
 }
